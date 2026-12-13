@@ -1,0 +1,148 @@
+name: oti-practice-1
+
+x-catalog-env: &catalog-env
+  LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:local_demo_only@postgres:5432/lakekeeper
+  LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://lakekeeper:local_demo_only@postgres:5432/lakekeeper
+  LAKEKEEPER__PG_ENCRYPTION_KEY: local-practice-1-encryption-key
+  LAKEKEEPER__AUTHZ_BACKEND: allowall
+  LAKEKEEPER__BASE_URI: http://lakekeeper:8181
+
+services:
+  postgres:
+    image: postgres:17.6
+    environment:
+      POSTGRES_DB: lakekeeper
+      POSTGRES_USER: lakekeeper
+      POSTGRES_PASSWORD: local_demo_only
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U lakekeeper -d lakekeeper"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: local_demo_only
+      MC_HOST_local: http://minioadmin:local_demo_only@localhost:9000
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: [CMD, mc, ready, local]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_HOST_store: http://minioadmin:local_demo_only@minio:9000
+    command: [mb, --ignore-existing, store/warehouse]
+
+  catalog-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.0
+    environment: *catalog-env
+    command: [migrate]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.0
+    environment: *catalog-env
+    command: [serve]
+    ports:
+      - "127.0.0.1:8181:8181"
+    depends_on:
+      catalog-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, /home/nonroot/lakekeeper, healthcheck]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  catalog-init:
+    image: python:3.12.11-slim
+    working_dir: /project
+    volumes:
+      - ./scripts:/project/scripts:ro
+    command: [python, scripts/bootstrap.py]
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+
+  trino:
+    image: trinodb/trino:484
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+      - ./trino/config.properties:/etc/trino/config.properties:ro
+      - ./trino/jvm.config:/etc/trino/jvm.config:ro
+    depends_on:
+      catalog-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          case "$$(curl -fsS http://localhost:8080/v1/info)" in
+            *'"starting":false'*|*'"starting": false'*) exit 0 ;;
+            *) exit 1 ;;
+          esac
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  runner:
+    image: python:3.12.11-slim
+    profiles: [tools]
+    working_dir: /project
+    volumes:
+      - ./scripts:/project/scripts:ro
+      - ./sql:/project/sql:ro
+      - ./evidence:/project/evidence
+    command: [python, -B, -u, scripts/pipeline.py]
+    depends_on:
+      trino:
+        condition: service_healthy
+
+  superset:
+    build: ./superset
+    environment:
+      SUPERSET_CONFIG_PATH: /app/setup/superset_config.py
+      SUPERSET_SECRET_KEY: local-practice-1-superset-key-change-for-production
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - supersetdata:/app/superset_home
+      - ./superset:/app/setup:ro
+    command: [/bin/sh, /app/setup/start.sh]
+    depends_on:
+      trino:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:8088/health]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 90s
+
+volumes:
+  pgdata:
+  miniodata:
+  supersetdata:
